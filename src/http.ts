@@ -80,6 +80,18 @@ app.post(MCP_PATH, async (req: Request, res: Response) => {
     return;
   }
 
+  // A session id we don't know means the session is gone (server restart,
+  // idle reap). The MCP spec requires 404 here: that is what tells the client
+  // to open a new session instead of retrying a dead one.
+  if (sessionId) {
+    res.status(404).json({
+      jsonrpc: '2.0',
+      error: { code: -32001, message: 'Session not found' },
+      id: null,
+    });
+    return;
+  }
+
   if (!isInitializeRequest(req.body)) {
     res.status(400).json({
       jsonrpc: '2.0',
@@ -121,7 +133,9 @@ const handleSessionRequest = async (req: Request, res: Response) => {
   const sessionId = req.headers['mcp-session-id'] as string | undefined;
   const session = sessionId ? sessions.get(sessionId) : undefined;
   if (!session) {
-    res.status(400).send('Invalid or missing session id');
+    res.status(sessionId ? 404 : 400).send(
+      sessionId ? 'Session not found' : 'Missing session id'
+    );
     return;
   }
   session.lastSeen = Date.now();
