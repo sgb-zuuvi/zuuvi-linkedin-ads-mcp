@@ -12,7 +12,6 @@
  */
 import 'dotenv/config';
 import express, { Request, Response } from 'express';
-import { randomUUID } from 'node:crypto';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { LinkedInAdsMCPServer } from './index.js';
@@ -25,38 +24,65 @@ if (!PATH_SECRET) {
 }
 const MCP_PATH = `/mcp/${PATH_SECRET}`;
 
-/** Reap sessions idle longer than this (ms). */
-const SESSION_IDLE_MS = Number(process.env.MCP_SESSION_IDLE_MS ?? 10 * 60 * 1000);
-/** Hard ceiling on concurrent sessions, so a client loop can't exhaust memory. */
-const MAX_SESSIONS = Number(process.env.MCP_MAX_SESSIONS ?? 50);
+/** Hard ceiling on concurrent in-flight requests, so a client loop can't exhaust memory. */
+const MAX_CONCURRENT = Number(process.env.MCP_MAX_CONCURRENT ?? 50);
 
-interface Session {
-  transport: StreamableHTTPServerTransport;
-  server: LinkedInAdsMCPServer;
-  lastSeen: number;
+let inFlight = 0;
+
+/** Handshake replayed in-process for clients that skip initialize. */
+const INITIALIZE_BODY = {
+  jsonrpc: '2.0' as const,
+  id: 'srv-init',
+  method: 'initialize',
+  params: {
+    protocolVersion: '2025-06-18',
+    capabilities: {},
+    clientInfo: { name: 'zuuvi-linkedin-ads-mcp', version: '1.0.0' },
+  },
+};
+
+/** Minimal stand-ins so the SDK can run the handshake without a real round trip. */
+class PassThroughRequest {
+  headers: Record<string, string> = {
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+  };
+  method = 'POST';
+  constructor(public body: unknown) {}
+  on(): this {
+    return this;
+  }
 }
 
-const sessions = new Map<string, Session>();
-
-async function destroySession(id: string, reason: string): Promise<void> {
-  const session = sessions.get(id);
-  if (!session) return;
-  sessions.delete(id);
-  try {
-    await session.transport.close();
-    await session.server.close();
-  } catch (error) {
-    console.error(`[mcp] error closing session ${id}:`, error);
+class NullResponse {
+  headersSent = false;
+  statusCode = 200;
+  writeHead(): this {
+    return this;
   }
-  console.error(`[mcp] session ${id} closed (${reason}); ${sessions.size} active`);
+  setHeader(): this {
+    return this;
+  }
+  write(): boolean {
+    return true;
+  }
+  end(): this {
+    return this;
+  }
+  on(): this {
+    return this;
+  }
+  once(): this {
+    return this;
+  }
+  emit(): boolean {
+    return true;
+  }
+  removeListener(): this {
+    return this;
+  }
+  flushHeaders(): void {}
 }
-
-setInterval(() => {
-  const cutoff = Date.now() - SESSION_IDLE_MS;
-  for (const [id, session] of sessions) {
-    if (session.lastSeen < cutoff) void destroySession(id, 'idle');
-  }
-}, 60_000).unref();
 
 const app = express();
 app.use(express.json({ limit: '10mb' }));
@@ -64,94 +90,88 @@ app.use(express.json({ limit: '10mb' }));
 app.get('/healthz', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
-    sessions: sessions.size,
+    inFlight,
     rssMb: Math.round(process.memoryUsage().rss / 1024 / 1024),
     uptimeSec: Math.round(process.uptime()),
   });
 });
 
 app.post(MCP_PATH, async (req: Request, res: Response) => {
-  const sessionId = req.headers['mcp-session-id'] as string | undefined;
-  const existing = sessionId ? sessions.get(sessionId) : undefined;
-
-  if (existing) {
-    existing.lastSeen = Date.now();
-    await existing.transport.handleRequest(req, res, req.body);
-    return;
-  }
-
-  // A session id we don't know means the session is gone (server restart,
-  // idle reap). The MCP spec requires 404 here: that is what tells the client
-  // to open a new session instead of retrying a dead one.
-  if (sessionId) {
-    res.status(404).json({
-      jsonrpc: '2.0',
-      error: { code: -32001, message: 'Session not found' },
-      id: null,
-    });
-    return;
-  }
-
-  if (!isInitializeRequest(req.body)) {
-    res.status(400).json({
-      jsonrpc: '2.0',
-      error: { code: -32000, message: 'Bad Request: no valid session id' },
-      id: null,
-    });
-    return;
-  }
-
-  if (sessions.size >= MAX_SESSIONS) {
-    console.error(`[mcp] refusing new session: ${sessions.size} already open`);
+  if (inFlight >= MAX_CONCURRENT) {
+    console.error(`[mcp] refusing request: ${inFlight} already in flight`);
     res.status(503).json({
       jsonrpc: '2.0',
-      error: { code: -32000, message: 'Server busy: too many sessions' },
+      error: { code: -32000, message: 'Server busy' },
       id: null,
     });
     return;
   }
 
+  // Stateless: one short-lived Server + transport per request, both closed as
+  // soon as the response is done. Clients here (Claude connectors, Paperclip)
+  // send tool calls without a session handshake, so there is no session to
+  // keep — and nothing accumulates between requests.
   const server = new LinkedInAdsMCPServer();
   const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: () => randomUUID(),
-    onsessioninitialized: (id: string) => {
-      sessions.set(id, { transport, server, lastSeen: Date.now() });
-      console.error(`[mcp] session ${id} opened; ${sessions.size} active`);
-    },
+    sessionIdGenerator: undefined,
   });
 
-  transport.onclose = () => {
-    if (transport.sessionId) void destroySession(transport.sessionId, 'transport closed');
+  inFlight += 1;
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    inFlight -= 1;
+    void transport.close().catch(() => {});
+    void server.close().catch(() => {});
   };
+  res.on('close', dispose);
 
-  await server.mcpServer.connect(transport);
-  await transport.handleRequest(req, res, req.body);
+  try {
+    await server.mcpServer.connect(transport);
+
+    // The SDK rejects anything before initialize, so run the handshake
+    // in-process first when the client skipped it.
+    if (!isInitializeRequest(req.body)) {
+      await transport.handleRequest(
+        new PassThroughRequest(INITIALIZE_BODY) as unknown as Request,
+        new NullResponse() as unknown as Response,
+        INITIALIZE_BODY
+      );
+    }
+
+    await transport.handleRequest(req, res, req.body);
+  } catch (error) {
+    console.error('[mcp] request failed:', error);
+    if (!res.headersSent) {
+      res.status(500).json({
+        jsonrpc: '2.0',
+        error: { code: -32603, message: 'Internal server error' },
+        id: null,
+      });
+    }
+    dispose();
+  }
 });
 
-// SSE stream (GET) and session teardown (DELETE)
-const handleSessionRequest = async (req: Request, res: Response) => {
-  const sessionId = req.headers['mcp-session-id'] as string | undefined;
-  const session = sessionId ? sessions.get(sessionId) : undefined;
-  if (!session) {
-    res.status(sessionId ? 404 : 400).send(
-      sessionId ? 'Session not found' : 'Missing session id'
-    );
-    return;
-  }
-  session.lastSeen = Date.now();
-  await session.transport.handleRequest(req, res);
+// Stateless: there is no server-initiated stream and no session to delete.
+const methodNotAllowed = (_req: Request, res: Response) => {
+  res.status(405).json({
+    jsonrpc: '2.0',
+    error: { code: -32000, message: 'Method not allowed: server is stateless' },
+    id: null,
+  });
 };
 
-app.get(MCP_PATH, handleSessionRequest);
-app.delete(MCP_PATH, handleSessionRequest);
+app.get(MCP_PATH, methodNotAllowed);
+app.delete(MCP_PATH, methodNotAllowed);
 
 const httpServer = app.listen(PORT, () => {
   console.error(`[mcp] LinkedIn Ads MCP listening on :${PORT} at /mcp/<secret>`);
 });
 
 async function shutdown(signal: string): Promise<void> {
-  console.error(`[mcp] ${signal} — closing ${sessions.size} session(s)`);
-  await Promise.all([...sessions.keys()].map((id) => destroySession(id, 'shutdown')));
+  console.error(`[mcp] ${signal} — ${inFlight} request(s) in flight`);
   httpServer.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 5000).unref();
 }
