@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import 'dotenv/config';
+import { pathToFileURL } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -109,7 +110,7 @@ const TOOLS: Tool[] = [
   uploadImageTool,
 ];
 
-class LinkedInAdsMCPServer {
+export class LinkedInAdsMCPServer {
   private server: Server;
   private apiClient: LinkedInApiClient;
   private tokenStore: TokenStore;
@@ -286,6 +287,15 @@ class LinkedInAdsMCPServer {
     });
   }
 
+  /** The underlying MCP Server, for transports other than stdio. */
+  get mcpServer(): Server {
+    return this.server;
+  }
+
+  async close(): Promise<void> {
+    await this.server.close();
+  }
+
   async run(): Promise<void> {
     const transport = new StdioServerTransport();
     await this.server.connect(transport);
@@ -293,5 +303,13 @@ class LinkedInAdsMCPServer {
   }
 }
 
-const server = new LinkedInAdsMCPServer();
-server.run().catch(console.error);
+// Only self-start on stdio when this file is the process entrypoint.
+// dist/http.js imports the class instead and runs it over Streamable HTTP.
+const isMain =
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isMain) {
+  const server = new LinkedInAdsMCPServer();
+  server.run().catch(console.error);
+}
